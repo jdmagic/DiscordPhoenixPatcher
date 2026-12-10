@@ -1,4 +1,5 @@
 import { type Bytes, byteSequenceOffsets, utf8, view } from "../shared/binary.ts";
+import { arm64FunctionLookup } from "./arm64.ts";
 import { relativeRelocations } from "./elf-relocations.ts";
 import { type readElf, unwindFunctionLookup } from "./elf.ts";
 import { type CodeRange, type MappedSection, readNativeImage } from "./image.ts";
@@ -12,6 +13,10 @@ type Elf = Pick<ReturnType<typeof readElf>, "is64Bit" | "dataSegments" | "reloca
 // The gate moved from a shared experiment to a platform-specific one in 2.0.101024,
 // so every experiment present in the host is patched.
 const experiments = ["2026-11-phoenix-app-access", "2026-12-phoenix-app-access-desktop"];
+
+function isMissingBoundary(error: Error) {
+    return /no function boundary|outside a patchable function|no \.eh_frame record/.test(error.message);
+}
 
 export class MissingPhoenixHostExperimentError extends Error {
     constructor() {
@@ -199,7 +204,27 @@ export function patchPhoenixHost(bytes: Bytes, abi: string) {
         slotsFor = experiment => experimentSlots(image, rodata, patch.relativeType, relocationLimit, experiment);
         if (image.is64Bit) {
             const findRange = unwindFunctionLookup(image, code);
-            findFunction = (reference, patchSize) => findRange(reference, patchSize).start - code.address;
+            // Android arm64 builds from 359207 onwards keep .eh_frame records for only a small subset of
+            // functions, so fall back to call-graph boundaries when the evaluator has no unwind record.
+            const findArm64Range =
+                abi === "arm64-v8a"
+                    ? arm64FunctionLookup(code, () =>
+                          Array.from(
+                              relativeRelocations(image.relocations, patch.relativeType!, relocationLimit),
+                              relocation => relocation.addend
+                          )
+                      )
+                    : undefined;
+            findFunction = (reference, patchSize) => {
+                try {
+                    return findRange(reference, patchSize).start - code.address;
+                } catch (error) {
+                    if (!findArm64Range || !(error instanceof Error) || !isMissingBoundary(error)) {
+                        throw error;
+                    }
+                    return findArm64Range(reference, patchSize).start - code.address;
+                }
+            };
         } else {
             findFunction = thumbFunctionLookup(image.section(".ARM.exidx"), code);
         }
